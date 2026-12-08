@@ -169,12 +169,18 @@ static void slotMigrationJobListAdd(slotMigrationJob *job, bool at_head) {
 
 /* Independently derive the expected index from the job list for debug checks.
  * Do not refresh the cache here: a missed invalidation must remain visible.
- * Compare export pointers without dereferencing potentially stale jobs. */
-static bool verifySlotMigrationIndex(void) {
+ * Compare export pointers without dereferencing potentially stale jobs.
+ * Comparing the slot maps costs O(CLUSTER_SLOTS), so it can be skipped with
+ * check_slots set to false. */
+static bool verifySlotMigrationIndex(bool check_slots) {
     serverAssert(slot_migration_index.clean);
     int num_exports = 0, num_imports = 0;
-    bool slot_exporting[CLUSTER_SLOTS] = {0};
-    bool slot_importing[CLUSTER_SLOTS] = {0};
+    bool slot_exporting[CLUSTER_SLOTS];
+    bool slot_importing[CLUSTER_SLOTS];
+    if (check_slots) {
+        memset(slot_exporting, 0, sizeof(slot_exporting));
+        memset(slot_importing, 0, sizeof(slot_importing));
+    }
     listNode *export_node = slot_migration_index.exports ? listFirst(slot_migration_index.exports) : NULL;
 
     if (server.cluster && server.cluster->slot_migration_jobs) {
@@ -195,6 +201,7 @@ static bool verifySlotMigrationIndex(void) {
                 num_imports++;
                 slots = slot_importing;
             }
+            if (!check_slots) continue;
 
             listIter ri;
             listNode *rn;
@@ -211,17 +218,22 @@ static bool verifySlotMigrationIndex(void) {
     return export_node == NULL &&
            num_exports == slot_migration_index.num_exports &&
            num_imports == slot_migration_index.num_imports &&
-           memcmp(slot_exporting, slot_migration_index.slot_exporting, sizeof(slot_exporting)) == 0 &&
-           memcmp(slot_importing, slot_migration_index.slot_importing, sizeof(slot_importing)) == 0;
+           (!check_slots ||
+            (memcmp(slot_exporting, slot_migration_index.slot_exporting, sizeof(slot_exporting)) == 0 &&
+             memcmp(slot_importing, slot_migration_index.slot_importing, sizeof(slot_importing)) == 0));
 }
 
 /* Rebuilds the index from server.cluster->slot_migration_jobs if a job was
  * added, freed, or moved between finished and unfinished states since the last
  * rebuild. Every lookup that reads the index calls this first. With debug
- * assertions enabled, check even a clean index to catch missed invalidation. */
+ * assertions enabled, check even a clean index to catch missed invalidation.
+ * A single missed invalidation changes the job counts or the export list, so a
+ * clean index skips the slot maps: per-slot lookups run in loops over all slots
+ * (e.g. clusterUpdateSlotsConfigWith), where an O(CLUSTER_SLOTS) check per
+ * lookup stalls the event loop. */
 static void refreshSlotMigrationIndex(void) {
     if (slot_migration_index.clean) {
-        debugServerAssert(verifySlotMigrationIndex());
+        debugServerAssert(verifySlotMigrationIndex(false));
         return;
     }
     slot_migration_index.clean = true;
@@ -236,7 +248,7 @@ static void refreshSlotMigrationIndex(void) {
         slot_migration_index.exports = listCreate();
     }
     if (!server.cluster || !server.cluster->slot_migration_jobs) {
-        debugServerAssert(verifySlotMigrationIndex());
+        debugServerAssert(verifySlotMigrationIndex(true));
         return;
     }
 
@@ -267,7 +279,7 @@ static void refreshSlotMigrationIndex(void) {
             }
         }
     }
-    debugServerAssert(verifySlotMigrationIndex());
+    debugServerAssert(verifySlotMigrationIndex(true));
 }
 
 /* Create an empty list of slot ranges. */
